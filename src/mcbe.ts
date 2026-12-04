@@ -36,15 +36,6 @@ export type BedrockMessage = {
   body?: Record<string, any>;
 };
 
-type BedrockServerStatus = {
-  currentPlayerCount: number;
-  details: string;
-  maxPlayerCount: number;
-  players: string;
-  statusCode: number;
-  statusMessage: string;
-};
-
 export type PollResult = {
   serverId: string;
   players: Player[];
@@ -61,16 +52,10 @@ export type MCBEStartOptions = {
   externalPolling?: boolean;
   onPollingChange?: (intervalMs: number | undefined) => void;
 };
-type PlayerEvent = Player & {
-  serverId: string;
-};
-type PlayerJoinEvent = Player & {
-  serverId: string;
-};
 
-type PlayerLeaveEvent = Player & {
-  serverId: string;
-};
+type PlayerJoinEvent = Player & { serverId: string };
+type PlayerLeaveEvent = Player & { serverId: string };
+
 type Events = {
   chat: PlayerMessage;
   me: PlayerMessage;
@@ -87,15 +72,21 @@ type Events = {
 
 type EventName = keyof Events;
 
+/**
+ * 最小限のイベントエミッタ。
+ * リスナー内の例外は "error" イベントへ変換して伝搬し、"error" 自体の例外は握りつぶす
+ * (無限ループを避けるため)。
+ */
 class EventEmitter {
-  private listeners = new Map<string, Set<Listener>>();
+  private listeners = new Map<EventName, Set<Listener>>();
 
   on<K extends EventName>(event: K, listener: Listener<Events[K]>): this {
-    if (!this.listeners.has(event)) {
-      this.listeners.set(event, new Set());
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
     }
-
-    this.listeners.get(event)!.add(listener as Listener);
+    set.add(listener as Listener);
     return this;
   }
 
@@ -104,7 +95,6 @@ class EventEmitter {
       this.off(event, wrapper);
       listener(data, serverId);
     };
-
     return this.on(event, wrapper);
   }
 
@@ -114,34 +104,27 @@ class EventEmitter {
   }
 
   emit<K extends EventName>(event: K, data: Events[K], serverId = ""): boolean {
-    const listeners = this.listeners.get(event);
+    const set = this.listeners.get(event);
+    if (!set?.size) return false;
 
-    if (!listeners?.size) return false;
-
-    for (const listener of [...listeners]) {
+    for (const listener of [...set]) {
       try {
         listener(data, serverId);
       } catch (error) {
-        if (event !== "error") {
-          this.emit(
-            "error",
-            error instanceof Error ? error : new Error(String(error)),
-            serverId,
-          );
-        }
+        if (event === "error") continue;
+        this.emit(
+          "error",
+          error instanceof Error ? error : new Error(String(error)),
+          serverId,
+        );
       }
     }
-
     return true;
   }
 
   removeAllListeners(event?: EventName): this {
-    if (event) {
-      this.listeners.delete(event);
-    } else {
-      this.listeners.clear();
-    }
-
+    if (event) this.listeners.delete(event);
+    else this.listeners.clear();
     return this;
   }
 
@@ -149,28 +132,33 @@ class EventEmitter {
     return this.listeners.get(event)?.size ?? 0;
   }
 }
-function uuid(): string {
-  return crypto.randomUUID();
-}
 
 function createHeader(purpose: string) {
   return {
     version: 1,
-    requestId: uuid(),
+    requestId: crypto.randomUUID(),
     messageType: "commandRequest",
     messagePurpose: purpose,
   };
 }
 
+function toText(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (raw instanceof ArrayBuffer) return new TextDecoder().decode(raw);
+  if (ArrayBuffer.isView(raw)) return new TextDecoder().decode(raw as ArrayBufferView);
+  return String(raw);
+}
+
 function isRawText(message: string): boolean {
   try {
     const parsed = JSON.parse(message);
-
     return typeof parsed === "object" && parsed !== null && "rawtext" in parsed;
   } catch {
     return false;
   }
 }
+
+const LISTD_RESULT_RE = /###\*\s*(\{.*?\})\s*\*###/s;
 
 export class MCBEWebSocket extends EventEmitter {
   private socket: WebSocket;
@@ -185,11 +173,9 @@ export class MCBEWebSocket extends EventEmitter {
   private onPollingChange?: (intervalMs: number | undefined) => void;
 
   private pending = new Map<string, (body: Record<string, any>) => void>();
-
   private previousPlayers: Player[] = [];
 
   public playerList: Player[] = [];
-
   public currentCount = 0;
   public maxCount = 0;
 
@@ -199,7 +185,8 @@ export class MCBEWebSocket extends EventEmitter {
     this.serverId = serverId;
   }
 
-  emit<K extends EventName>(event: K, data: Events[K], serverId = ""): boolean {
+  // すべての emit に自分の serverId を乗せる
+  emit<K extends EventName>(event: K, data: Events[K]): boolean {
     return super.emit(event, data, this.serverId);
   }
 
@@ -227,35 +214,22 @@ export class MCBEWebSocket extends EventEmitter {
 
     this.configure(options);
 
-    const attachListeners =
-      options.attachListeners ?? this.defaultAttachListeners;
+    const attachListeners = options.attachListeners ?? this.defaultAttachListeners;
     const subscribe = options.subscribe ?? this.defaultSubscribe;
 
     this.started = true;
 
     if (attachListeners) {
-      this.socket.addEventListener("message", (event) => {
-        this.handleMessage(event.data);
-      });
-
-      this.socket.addEventListener("close", () => {
-        this.handleClose();
-      });
-
-      this.socket.addEventListener("error", () => {
-        this.handleError(new Error("WebSocket error"));
-      });
+      this.socket.addEventListener("message", (event) => this.handleMessage(event.data));
+      this.socket.addEventListener("close", () => this.handleClose());
+      this.socket.addEventListener("error", () => this.handleError(new Error("WebSocket error")));
     }
 
     if (subscribe) {
-      this.socket.send(
-        JSON.stringify({
-          header: createHeader("subscribe"),
-          body: {
-            eventName: "PlayerMessage",
-          },
-        }),
-      );
+      this.send({
+        header: createHeader("subscribe"),
+        body: { eventName: "PlayerMessage" },
+      });
     }
 
     return this;
@@ -272,124 +246,79 @@ export class MCBEWebSocket extends EventEmitter {
   }
 
   handleError(error: unknown = new Error("WebSocket error")): void {
-    this.emit(
-      "error",
-      error instanceof Error ? error : new Error(String(error)),
-    );
+    this.emit("error", error instanceof Error ? error : new Error(String(error)));
   }
 
   handleMessage(raw: unknown): void {
-    let text: string;
-
-    if (typeof raw === "string") {
-      text = raw;
-    } else if (raw instanceof ArrayBuffer) {
-      text = new TextDecoder().decode(raw);
-    } else if (ArrayBuffer.isView(raw)) {
-      text = new TextDecoder().decode(raw);
-    } else {
-      text = String(raw);
-    }
-
     let msg: BedrockMessage;
-
     try {
-      msg = JSON.parse(text);
+      msg = JSON.parse(toText(raw));
     } catch (error) {
-      this.emit(
-        "error",
-        error instanceof Error ? error : new Error(String(error)),
-      );
+      this.emit("error", error instanceof Error ? error : new Error(String(error)));
       return;
     }
 
     this.emit("raw", msg);
 
-    const header = msg.header;
-    const body = msg.body;
-
+    const { header, body } = msg;
     if (!header || !body) return;
 
-    // コマンド応答
     if (header.messagePurpose === "commandResponse") {
-      const requestId = header.requestId;
-
-      if (requestId) {
-        const callback = this.pending.get(requestId);
-
-        if (callback) {
-          this.pending.delete(requestId);
-          callback(body);
-        }
-      }
-
+      this.resolvePending(header.requestId, body);
       return;
     }
 
-    // イベント
     if (header.messagePurpose !== "event") return;
 
-    const eventName = header.eventName;
-
-    switch (eventName) {
-      case "PlayerMessage": {
-        const message: PlayerMessage = {
-          ...(body as unknown as Omit<PlayerMessage, "serverId">),
-          serverId: this.serverId,
-        };
-
-        if (message.type === "chat") {
-          this.emit("chat", message);
-        } else if (message.type === "me") {
-          this.emit("me", message);
-        } else if (message.type === "say") {
-          this.emit("say", message);
-        } else if (message.type === "tell") {
-          this.emit(isRawText(message.message) ? "tellraw" : "tell", message);
-        }
-
+    switch (header.eventName) {
+      case "PlayerMessage":
+        this.handlePlayerMessage(body as unknown as Omit<PlayerMessage, "serverId">);
         break;
-      }
-
-      case "PlayerJoin": {
-        const player = body as Player;
-
-        this.emit("join", {
-          ...player,
-          serverId: this.serverId,
-        });
+      case "PlayerJoin":
+        this.emit("join", { ...(body as Player), serverId: this.serverId });
         break;
-      }
-
-      case "PlayerLeave": {
-        const player = body as Player;
-
-        this.emit("leave", {
-          ...player,
-          serverId: this.serverId,
-        });
+      case "PlayerLeave":
+        this.emit("leave", { ...(body as Player), serverId: this.serverId });
         break;
-      }
     }
   }
 
-  sendCommand(
-    command: string,
-    origin = "player",
-  ): Promise<Record<string, any>> {
+  private resolvePending(requestId: string | undefined, body: Record<string, any>): void {
+    if (!requestId) return;
+    const callback = this.pending.get(requestId);
+    if (!callback) return;
+    this.pending.delete(requestId);
+    callback(body);
+  }
+
+  private handlePlayerMessage(body: Omit<PlayerMessage, "serverId">): void {
+    const message: PlayerMessage = { ...body, serverId: this.serverId };
+
+    switch (message.type) {
+      case "chat":
+      case "me":
+      case "say":
+        this.emit(message.type, message);
+        break;
+      case "tell":
+        this.emit(isRawText(message.message) ? "tellraw" : "tell", message);
+        break;
+    }
+  }
+
+  private send(payload: unknown): void {
+    this.socket.send(JSON.stringify(payload));
+  }
+
+  sendCommand(command: string, origin = "player"): Promise<Record<string, any>> {
     if (!this.started) {
-      // return Promise.reject(new Error("WebSocket is not started"));
       return Promise.reject({});
     }
 
     const header = createHeader("commandRequest");
-
     const payload = {
       header,
-      body: {
-        origin: { type: origin },
-        commandLine: command,
-      },
+      body: { origin: { type: origin }, commandLine: command },
       version: 1,
     };
 
@@ -405,7 +334,7 @@ export class MCBEWebSocket extends EventEmitter {
       });
 
       try {
-        this.socket.send(JSON.stringify(payload));
+        this.send(payload);
       } catch (error) {
         clearTimeout(timeout);
         this.pending.delete(header.requestId);
@@ -414,23 +343,17 @@ export class MCBEWebSocket extends EventEmitter {
     });
   }
 
-  async poll(): Promise<PollResult> {
-    const response = await this.sendCommand("/listd");
-
-    const details = response.details;
-
+  private parseListD(details: unknown): Player[] {
     if (typeof details !== "string") {
       throw new Error("Invalid listd response: details not found");
     }
 
-    const match = details.match(/###\*\s*(\{.*?\})\s*\*###/s);
-
+    const match = details.match(LISTD_RESULT_RE);
     if (!match) {
       throw new Error("Invalid listd response: listd data not found");
     }
 
     let result: ListDResult;
-
     try {
       result = JSON.parse(match[1]);
     } catch {
@@ -441,19 +364,22 @@ export class MCBEWebSocket extends EventEmitter {
       throw new Error("Invalid listd command result");
     }
 
-    const players = result.result;
+    return result.result;
+  }
+
+  async poll(): Promise<PollResult> {
+    const response = await this.sendCommand("/listd");
+    const players = this.parseListD(response.details);
 
     const join = players.filter(
       (p) => !this.previousPlayers.some((old) => old.uuid === p.uuid),
     );
-
     const leave = this.previousPlayers.filter(
       (p) => !players.some((current) => current.uuid === p.uuid),
     );
 
     this.previousPlayers = players;
     this.playerList = players;
-
     this.currentCount = response.currentPlayerCount;
     this.maxCount = response.maxPlayerCount;
 
@@ -472,7 +398,6 @@ export class MCBEWebSocket extends EventEmitter {
     for (const player of join) {
       this.emit("join", { ...player, serverId: this.serverId });
     }
-
     for (const player of leave) {
       this.emit("leave", { ...player, serverId: this.serverId });
     }
@@ -491,12 +416,7 @@ export class MCBEWebSocket extends EventEmitter {
     if (this.polling) return this;
 
     this.polling = setInterval(() => {
-      this.poll().catch((error) => {
-        this.emit(
-          "error",
-          error instanceof Error ? error : new Error(String(error)),
-        );
-      });
+      this.poll().catch((error) => this.handleError(error));
     }, interval);
 
     return this;
@@ -520,11 +440,7 @@ export class MCBEWebSocket extends EventEmitter {
   stop(): void {
     this.stopPolling();
     this.started = false;
-
-    for (const requestId of this.pending.keys()) {
-      this.pending.delete(requestId);
-    }
-
+    this.pending.clear();
     this.removeAllListeners();
   }
 
@@ -559,10 +475,7 @@ export abstract class MCBEDurableObject<E = unknown> extends DurableObject<E> {
   constructor(ctx: DurableObjectState, env: E) {
     super(ctx, env);
 
-    this.ctx.blockConcurrencyWhile(async () => {
-      await this.restoreAllSockets();
-    });
-    
+    this.ctx.blockConcurrencyWhile(() => this.restoreAllSockets());
   }
 
   /**
@@ -613,113 +526,55 @@ export abstract class MCBEDurableObject<E = unknown> extends DurableObject<E> {
     const output: Record<string, BroadcastCommandResult> = {};
     entries.forEach(([serverId], index) => {
       const result = results[index];
-      if (result.status === "fulfilled") {
-        output[serverId] = { ok: true, data: result.value };
-      } else {
-        output[serverId] = {
-          ok: false,
-          error:
-            result.reason instanceof Error
-              ? result.reason.message
-              : String(result.reason),
-        };
-      }
+      output[serverId] =
+        result.status === "fulfilled"
+          ? { ok: true, data: result.value }
+          : {
+              ok: false,
+              error:
+                result.reason instanceof Error
+                  ? result.reason.message
+                  : String(result.reason),
+            };
     });
 
     return output;
   }
 
   async fetch(request: Request): Promise<Response> {
-    if (new URL(request.url).searchParams.has("test")) {
-  const pair = new WebSocketPair();
-  const client = pair[0];
-  const server = pair[1];
-
-  this.ctx.acceptWebSocket(server);
-
-  console.log("[TEST] accepted");
-
-  return new Response(null, {
-    status: 101,
-    webSocket: client,
-  });
-}
-    console.log("[DO FETCH]", request.method, request.url);
-    for (const name of [
-      "sec-websocket-protocol",
-      "sec-websocket-version",
-      "origin",
-      "user-agent",
-      "connection",
-      "host",
-    ]) {
-      console.log(`[HEADER] ${name}:`, request.headers.get(name));
-    }
-    console.log(
-      "[HEADER] protocol:",
-      request.headers.get("sec-websocket-protocol"),
-    );
-    console.log(
-      "[HEADER] version:",
-      request.headers.get("sec-websocket-version"),
-    );
-    console.log("[HEADER] origin:", request.headers.get("origin"));
     if (request.headers.get("Upgrade") !== "websocket") {
-      console.log("[DO] Rejected: not a WebSocket request");
       return new Response("Expected WebSocket", { status: 426 });
     }
-
-    console.log("[DO] WebSocket upgrade accepted");
 
     const serverId = this.resolveServerId(request);
 
     // 同じ serverId で既存接続がある場合は置き換える
     for (const [existingWs, existingMc] of this.socketToClient.entries()) {
-      if (existingMc.serverId === serverId) {
-        try {
-          existingWs.close(1000, "Replaced by new connection");
-        } catch {
-          // Ignore already-closed sockets
-        }
-        existingMc.handleClose();
-        this.socketToClient.delete(existingWs);
-        this.socketAttachments.delete(existingWs);
+      if (existingMc.serverId !== serverId) continue;
+      try {
+        existingWs.close(1000, "Replaced by new connection");
+      } catch {
+        // Ignore already-closed sockets
       }
+      existingMc.handleClose();
+      this.socketToClient.delete(existingWs);
+      this.socketAttachments.delete(existingWs);
     }
 
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
-    
+    const { 0: client, 1: server } = new WebSocketPair();
 
     const attachment: SocketAttachment = { serverId };
     this.ctx.acceptWebSocket(server);
-    console.log("[WS] accepted")
     server.serializeAttachment(attachment);
 
-    console.log("[DO] initMcbe: start");
     await this.initMcbe(server, attachment, { subscribe: true });
-    console.log("[DO] initMcbe: completed");
-
-    console.log("[DO] scheduleNextAlarm: start");
     await this.scheduleNextAlarm();
-    console.log("[DO] scheduleNextAlarm: completed");
 
-    console.log("[DO] returning 101");
-
-    return new Response(null, {
-      status: 101,
-      webSocket: client,
-    });
+    return new Response(null, { status: 101, webSocket: client });
   }
 
-  async webSocketMessage(
-    ws: WebSocket,
-    message: string | ArrayBuffer,
-  ): Promise<void> {
-    const mc = this.socketToClient.get(ws);
-    mc?.handleMessage(message);
-     console.log("[WS] message", typeof message);
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    this.socketToClient.get(ws)?.handleMessage(message);
   }
 
   async webSocketClose(
@@ -728,8 +583,6 @@ export abstract class MCBEDurableObject<E = unknown> extends DurableObject<E> {
     reason: string,
     _wasClean: boolean,
   ): Promise<void> {
-    console.log("[WS] close", code, reason, _wasClean);
-
     try {
       ws.close(code, reason);
     } catch {
@@ -749,7 +602,6 @@ export abstract class MCBEDurableObject<E = unknown> extends DurableObject<E> {
   }
 
   async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
-    console.log("[WS] error", error);
     this.socketToClient.get(ws)?.handleError(error);
   }
 
@@ -776,8 +628,7 @@ export abstract class MCBEDurableObject<E = unknown> extends DurableObject<E> {
   }
 
   private async restoreAllSockets(): Promise<void> {
-    const sockets = this.ctx.getWebSockets();
-    for (const ws of sockets) {
+    for (const ws of this.ctx.getWebSockets()) {
       if (this.socketToClient.has(ws)) continue;
 
       const attachment =
@@ -794,12 +645,8 @@ export abstract class MCBEDurableObject<E = unknown> extends DurableObject<E> {
 
     for (const ws of this.ctx.getWebSockets()) {
       const interval = this.socketAttachments.get(ws)?.pollIntervalMs;
-      if (interval !== undefined) {
-        minInterval =
-          minInterval === undefined
-            ? interval
-            : Math.min(minInterval, interval);
-      }
+      if (interval === undefined) continue;
+      minInterval = minInterval === undefined ? interval : Math.min(minInterval, interval);
     }
 
     if (minInterval !== undefined) {
@@ -860,25 +707,14 @@ export type MCBEHandlerOptions = {
 };
 
 export function createMCBEHandler(options: MCBEHandlerOptions = {}) {
-  
   const binding = options.binding ?? "MCBE_DO";
   const getRoom =
     options.getRoom ??
-    ((request: Request) =>
-      new URL(request.url).searchParams.get("room") || "default");
+    ((request: Request) => new URL(request.url).searchParams.get("room") || "default");
 
   return {
-    async fetch(
-      request: Request,
-      env: Record<string, unknown>,
-    ): Promise<Response> {
-      console.log("[WORKER] Received:", {
-        url: request.url,
-        upgrade: request.headers.get("Upgrade"),
-      });
-
+    async fetch(request: Request, env: Record<string, unknown>): Promise<Response> {
       if (request.headers.get("Upgrade") !== "websocket") {
-        console.log("[WORKER] Rejected: not websocket");
         return new Response("Expected WebSocket", { status: 426 });
       }
 
@@ -889,17 +725,8 @@ export function createMCBEHandler(options: MCBEHandlerOptions = {}) {
       }
 
       const room = getRoom(request);
-      console.log("[WORKER] Forwarding to DO:", room);
-
       const id = namespace.idFromName(room);
-      const response = await namespace.get(id).fetch(request);
-
-      console.log("[WORKER] DO response:", {
-        status: response.status,
-        hasWebSocket: response.webSocket !== null,
-      });
-
-      return response;
+      return namespace.get(id).fetch(request);
     },
   };
 }
