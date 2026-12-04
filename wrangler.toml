@@ -1,0 +1,14 @@
+name = "websocket"
+main = "src/index.ts"
+compatibility_date = "2026-12-03"
+
+[[durable_objects.bindings]]
+name = "MCBE_DO"
+class_name = "MCBE"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MCBE"]
+
+[version_metadata]
+binding = "M_CF_VERSION"

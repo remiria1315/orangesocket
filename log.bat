@@ -1,0 +1,3 @@
+@echo starting logging...
+@wrangler tail
+@echo exit!

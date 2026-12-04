@@ -1,0 +1,5 @@
+.dev.vars
+.wrangler.toml.un~
+.git
+.wrangler
+node_module
